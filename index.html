@@ -480,7 +480,7 @@ cleanLegacyKeys(); loadStock();
 // 前后端共用同一个号（AppsScript.gs 文件头也写这个），便于对照是否同步上线。
 // 它同时用来确认手机上打开的到底是不是新版 —— iOS 把网页加到主屏后会
 // 缓存 HTML，光看界面分不出新旧。
-const APP_VER='V9.7';
+const APP_VER='V9.8';
 
 // ==================== Google Sheet 接口 ====================
 const SHEET_API = "https://script.google.com/macros/s/AKfycbzDitRTeV-EEm9ZIpu-YRXtx62xQH9UXMGBDtaYBu9sto0ilh0VGNq2MRhDY68xHDKnAA/exec";
@@ -3520,12 +3520,53 @@ function delRecurring(i){
 }
 
 // ==================== 现金页：收入 / 支出 ====================
-function monthLabel(){
-  const d=new Date();
+function monthLabel(ym){
+  const d=ym?new Date(+ym.slice(0,4), +ym.slice(5,7)-1, 1):new Date();
   const mons=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
   return mons[d.getMonth()]+' '+d.getFullYear();
 }
 let cashTab='in';
+// 支出页正在看的月份：null = 本月。退款时要回到原来那笔所在的月份去改小或删掉，
+// 小程序只拿得到最近 70 天的流水，所以最多往前切到这个窗口能碰到的月份。
+let expYm=null;
+function viewYm(){ return (cashTab==='ex' && expYm) || curYm(); }
+function expMonths(){
+  const cur=curYm(), set={}; set[cur]=1;
+  ledgerRows.forEach(function(r){ const ym=(r.date||'').slice(0,7);
+    if(ym && ym<cur && catKind(r.category)==='expense') set[ym]=1; });
+  return Object.keys(set).sort().reverse().slice(0,3);
+}
+function setExpMonth(ym){ expYm=(ym===curYm())?null:ym; expenseDrill=null; editingLedgerRow=null; renderIncome(); }
+// 这个月的流水是否完整：后端声明完整的是当月和上月，更早的只到 70 天窗口
+function expPartialNote(ym){
+  if(ym===curYm() || (ledgerMonths||[]).indexOf(ym)>=0) return '';
+  const d=new Date(todayD()); d.setDate(d.getDate()-70);
+  return '这个月只显示 '+(d.getMonth()+1)+'/'+d.getDate()+' 之后的记录，更早的请到 Sheet 修改';
+}
+function expenseByCat(ym){
+  const m={};
+  ledgerRows.forEach(function(r){
+    if((r.date||'').slice(0,7)!==ym || catKind(r.category)!=='expense') return;
+    const cat=(r.category||'UNCATEGORIZED').trim();
+    m[cat]=(m[cat]||0)+(parseFloat(r.amount)||0);
+  });
+  return m;
+}
+function expMonthChips(){
+  const list=expMonths(), cur=viewYm();
+  if(list.length<2) return '';
+  return '<div style="display:flex;gap:6px;margin:0 2px 10px">'+list.map(function(ym){
+    const on=ym===cur;
+    return '<div class="expmonth" onclick="setExpMonth(\''+ym+'\')" style="cursor:pointer;padding:5px 12px;border-radius:999px;font-size:12px;font-weight:600;'+
+      (on?'background:var(--cash);color:#fff':'background:var(--card);color:var(--ink-2)')+'">'+
+      (+ym.slice(5,7))+'月</div>';
+  }).join('')+'</div>';
+}
+// 现金只从最近一次对账算起：对账日之前的流水已经含在对账余额里，改它不影响现金
+function cashEffect(r){
+  return (!cashInfo.anchorDate || (r.date||'')>=cashInfo.anchorDate) ? signedOf(r) : 0;
+}
+function beforeAnchor(r){ return !!(cashInfo.anchorDate && (r.date||'')<cashInfo.anchorDate); }
 function renderIncome(){
   const wrap=document.getElementById('incomeWrap');
   if(!wrap) return;
@@ -3534,7 +3575,9 @@ function renderIncome(){
       '<div class="cashtab '+(cashTab==='in'?'on-in':'')+'" onclick="switchCashTab(\'in\')">收入</div>'+
       '<div class="cashtab '+(cashTab==='ex'?'on-ex':'')+'" onclick="switchCashTab(\'ex\')">支出</div>'+
     '</div>'+
-    '<div style="margin:2px 2px 10px;font-size:12px;color:var(--ink-faint);font-weight:600">'+monthLabel()+'</div>'+
+    (cashTab==='ex' && expMonthChips()
+      ? expMonthChips()
+      : '<div style="margin:2px 2px 10px;font-size:12px;color:var(--ink-faint);font-weight:600">'+monthLabel()+'</div>')+
     '<div id="cashTabBody"></div>';
   renderCashTabBody();
 }
@@ -3563,7 +3606,7 @@ function renderIncomeRows(){
   }
   return h;
 }
-function switchCashTab(t){ cashTab=t; expenseDrill=null; editingLedgerRow=null; renderIncome(); }
+function switchCashTab(t){ cashTab=t; expYm=null; expenseDrill=null; editingLedgerRow=null; renderIncome(); }
 function renderCashTabBody(){
   const body=document.getElementById('cashTabBody');
   if(!body) return;
@@ -3605,16 +3648,20 @@ function renderCashTabBody(){
     }else if(expenseDrill){
     renderExpenseDrill(body);
   }else{
+    const ym=viewYm(), isCur=(ym===curYm());
+    const src=isCur ? (monthExpense||{}) : expenseByCat(ym);
     const amounts={}; EXP_CATS.forEach(function(c){ amounts[c]=0; });
     let unmatchedTotal=0; const unmatchedNames=[];
-    Object.keys(monthExpense||{}).forEach(function(k){
+    Object.keys(src).forEach(function(k){
       const hit=matchCat(k);
-      const v=parseFloat(monthExpense[k])||0;
+      const v=parseFloat(src[k])||0;
       if(hit){ amounts[hit]+=v; }
       else{ unmatchedTotal+=v; if(unmatchedNames.indexOf(k)<0) unmatchedNames.push(k); }
     });
     const total=EXP_CATS.reduce(function(s,c){ return s+amounts[c]; },0)+unmatchedTotal;
+    const partial=expPartialNote(ym);
     body.innerHTML=
+      (partial?'<div class="exp-partial" style="margin:0 2px 10px;font-size:11px;color:var(--ink-faint)">'+partial+'</div>':'')+
       '<div class="expgrid">'+
         EXP_CATS.map(function(c){
           const a=amounts[c]; const pc=total>0?(a/total*100).toFixed(0):'0';
@@ -3622,7 +3669,7 @@ function renderCashTabBody(){
             '<div class="nm">'+c+'</div>'+
             '<div class="amt">$'+fmt(a)+'</div><div class="pc">占比 '+pc+'%</div></div>';
         }).join('')+
-        '<div class="expcell exptotal"><div class="nm">本月合计</div>'+
+        '<div class="expcell exptotal"><div class="nm">'+(isCur?'本月合计':(+ym.slice(5,7))+'月合计')+'</div>'+
           '<div class="amt">$'+fmt(total)+'</div></div>'+
       '</div>'+
       (unmatchedTotal>0
@@ -3641,7 +3688,7 @@ function openExpenseDrill(cat){ expenseDrill=cat; editingLedgerRow=null; renderC
 function closeExpenseDrill(){ expenseDrill=null; editingLedgerRow=null; renderCashTabBody(); }
 
 function drillRows(){
-  const ym=curYm();
+  const ym=viewYm();
   return ledgerRows.filter(function(r){
     if((r.date||'').slice(0,7)!==ym) return false;
     if(expenseDrill==='__ALL__') return true;
@@ -3656,7 +3703,8 @@ function renderExpenseDrill(body){
   const sum=rows.reduce(function(s,r){
     return s + (catKind(r.category)==='expense' ? (parseFloat(r.amount)||0) : 0);
   },0);
-  const title=(expenseDrill==='__ALL__')?'本月全部支出':expenseDrill;
+  const mlab=(viewYm()===curYm())?'本月':(+viewYm().slice(5,7))+'月';
+  const title=(expenseDrill==='__ALL__')?mlab+'全部支出':expenseDrill;
   let html=
     '<div style="display:flex;align-items:center;gap:10px;margin:2px 2px 12px">'+
       '<button style="background:none;border:none;font-size:15px;font-weight:600;color:var(--cash);font-family:inherit;cursor:pointer;padding:4px 6px 4px 0" onclick="closeExpenseDrill()">&lsaquo; 支出</button>'+
@@ -3664,7 +3712,7 @@ function renderExpenseDrill(body){
       '<div class="num" style="font-size:15px;font-weight:600">$'+fmt(sum)+'</div>'+
     '</div>';
   if(!rows.length){
-    html+='<div class="placeholder">本月这一类还没有记录</div>';
+    html+='<div class="placeholder">'+mlab+'这一类还没有记录</div>';
   }else{
     html+='<div class="group">'+rows.map(function(r){
       const isFix=!!(r.key||'');
@@ -3702,6 +3750,10 @@ function ledgerFormHtml(v, isEdit){
       '<button class="cancel" onclick="cancelLedgerForm()">取消</button>'+
       '<button class="save" style="background:var(--cash)" onclick="'+(isEdit?'saveLedgerEdit('+v.row+','+(v.amount||0)+')':'saveLedgerAdd()')+'">保存</button>'+
     '</div>'+
+    (isEdit && beforeAnchor(v)
+      ? '<div class="anchor-hint" style="font-size:11px;color:var(--ink-faint);margin:8px 2px 0;line-height:1.5">'+
+          '这笔在上次对账（'+cashInfo.anchorDate.replace(/-/g,'/')+'）之前：改小或删除只改支出统计，不会加回现金。退款到账后请对一次账</div>'
+      : '')+
     (isEdit?'<div class="delrow"><button class="danger" style="width:100%;border-radius:10px;padding:12px;font-size:14px;font-weight:600;font-family:inherit;cursor:pointer" onclick="deleteLedgerRow('+v.row+','+(v.amount||0)+')">删除这笔</button></div>':'')+
   '</div>';
 }
@@ -3752,12 +3804,12 @@ function saveLedgerAdd(){
   if(!v.date || !(v.amount>0)){ alert('请填写日期和金额'); return; }
   const tmp={row:-Date.now(), date:v.date, category:v.category,
              amount:v.amount, note:v.note, key:'', pending:true};
-  applyLocal(function(){ ledgerRows.push(tmp); applyCashDelta(signedOf(tmp)); });
+  applyLocal(function(){ ledgerRows.push(tmp); applyCashDelta(cashEffect(tmp)); });
   apiWrite({action:'addLedger', date:v.date, category:v.category, amount:v.amount, note:v.note})
     .then(function(res){
       if(res && res.status==='success'){ tmp.row=res.row; tmp.pending=false; refreshLedgerViews(); }
       else{ applyLocal(function(){ ledgerRows=ledgerRows.filter(function(x){ return x!==tmp; });
-                                   applyCashDelta(-signedOf(tmp)); });
+                                   applyCashDelta(-cashEffect(tmp)); });
             writeFailed(res,'补记'); }
     });
 }
@@ -3770,16 +3822,16 @@ function saveLedgerEdit(row, expectAmount){
   const backup=Object.assign({}, r);
   editingLedgerRow=null;
   applyLocal(function(){
-    const oldSigned=signedOf(r);
+    const oldEff=cashEffect(r);
     r.date=v.date; r.category=v.category; r.amount=v.amount; r.note=v.note;
-    applyCashDelta(signedOf(r)-oldSigned);
+    applyCashDelta(cashEffect(r)-oldEff);
   });
   apiWrite({action:'updateLedger', row:row, expectAmount:expectAmount,
             date:v.date, category:v.category, amount:v.amount, note:v.note})
     .then(function(res){
       if(!(res && res.status==='success')){
         applyLocal(function(){
-          const cur=signedOf(r); Object.assign(r, backup); applyCashDelta(signedOf(r)-cur);
+          const cur=cashEffect(r); Object.assign(r, backup); applyCashDelta(cashEffect(r)-cur);
         });
         writeFailed(res,'修改');
       }
@@ -3787,12 +3839,14 @@ function saveLedgerEdit(row, expectAmount){
 }
 
 function deleteLedgerRow(row, expectAmount){
-  if(!confirm('删除这笔支出？金额会自动加回 Chase。')) return;
   const idx=ledgerRows.findIndex(function(x){ return x.row===row; });
   if(idx<0) return;
   const backup=ledgerRows[idx];
+  if(!confirm(beforeAnchor(backup)
+      ? '删除这笔支出？\n它在上次对账之前，删除只改支出统计，不会加回 Chase；退款到账后请对一次账。'
+      : '删除这笔支出？金额会自动加回 Chase。')) return;
   editingLedgerRow=null;
-  applyLocal(function(){ ledgerRows.splice(idx,1); applyCashDelta(-signedOf(backup)); });
+  applyLocal(function(){ ledgerRows.splice(idx,1); applyCashDelta(-cashEffect(backup)); });
   apiWrite({action:'deleteLedger', row:row, expectAmount:expectAmount})
     .then(function(res){
       if(res && res.status==='success'){
@@ -3800,7 +3854,7 @@ function deleteLedgerRow(row, expectAmount){
         ledgerRows.forEach(function(x){ if(x.row>row) x.row--; });
         refreshLedgerViews();
       }else{
-        applyLocal(function(){ ledgerRows.splice(idx,0,backup); applyCashDelta(signedOf(backup)); });
+        applyLocal(function(){ ledgerRows.splice(idx,0,backup); applyCashDelta(cashEffect(backup)); });
         writeFailed(res,'删除');
       }
     });

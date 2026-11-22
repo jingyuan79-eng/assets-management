@@ -2859,3 +2859,99 @@ console.log('\n— 转账同步顺序 —');
   await send(W,'chase','marcus',50);
   ok('不涉及股票账户的转账不额外重拉（Marcus 那步除外）', W.log.filter(x=>x==='READ').length===1, W.log.join(' → '));
 }
+
+// ══════════════ 三十六、退款：切到原来那笔所在的月份改小或删除 ══════════════
+// 不新增退款类别：退款就是回到原来那笔改小（部分退）或删掉（全退）。
+// 跨月时支出页要能切回上月；只拿得到最近 70 天的流水。
+console.log('\n— 退款：跨月改小 / 删除 —');
+{
+  const pad2=(n)=>String(n).padStart(2,'0');
+  const T=new Date(); T.setHours(0,0,0,0);
+  const iso=(d)=>`${d.getFullYear()}-${pad2(d.getMonth()+1)}-${pad2(d.getDate())}`;
+  const dd=n=>{ const d=new Date(T); d.setDate(d.getDate()+n); return iso(d); };
+  const cur=iso(T).slice(0,7);
+  const prevD=iso(new Date(T.getFullYear(),T.getMonth()-1,10)), prev=prevD.slice(0,7);
+  const oldD=dd(-65), old=oldD.slice(0,7);
+  function world(anchorDate){
+    const tabs={
+      Ledger:mkSheet('Ledger',[['Date','category','amount','note','key'],
+        [oldD,'Dining',40,'旧餐厅',''],
+        [prevD,'Shopping',120,'Amazon',''],
+        [prevD,'Dining',25,'',''],
+        [dd(0),'Dining',30,'','']]),
+      Stock:mkSheet('Stock',[['Symbol','Category','Share','Cost','Price']]),
+      Anchor:mkSheet('Anchor',[['date','amount','note'],[anchorDate,20000,'起点']]),
+      Savings:mkSheet('Savings',[['ID','Name','Type','Balance','Rate','Last Post','Next update','Maturity','Status']]),
+      Bond:mkSheet('Bond',[['ID','Name','Type','Start','Term','Rate','Principal','Balance','LastPost','Status']]),
+      Ledger_monthly:mkSheet('Ledger_monthly',[])};
+    const g=backend(tabs);
+    const dom=new JSDOM(html,{runScripts:'dangerously',url:'https://x.test/',beforeParse(w){
+      w.localStorage.clear();
+      w.fetch=u=>{ const p=Object.fromEntries(new URL(u).searchParams); delete p._t;
+        const t=g.doGet({parameter:p}).getContent(); return Promise.resolve({json:async()=>JSON.parse(t)}); };
+      w.alert=m=>{ w.__alert=m; }; w.confirm=m=>{ w.__confirm=m; return true; }; w.scrollTo=()=>{};
+      w.Element.prototype.scrollIntoView=function(){}; }});
+    return {tabs,g,w:dom.window};
+  }
+  const amtOf=(W,note)=>{ const r=W.tabs.Ledger._rows.find(r=>r[3]===note); return r?r[2]:null; };
+  let W=world(dd(-100)); await wait(1500);
+  const w=W.w, txt=()=>w.document.getElementById('cashTabBody').textContent;
+  w.eval("openDetail('cash')"); w.switchCashTab('ex');
+  const chips=[...w.document.querySelectorAll('.expmonth')].map(x=>x.textContent);
+  ok('支出页出现月份切换：本月、上月（及 70 天内更早的月份）',
+     chips[0]===(+cur.slice(5))+'月' && chips.includes((+prev.slice(5))+'月'), chips.join(' '));
+  ok('默认看本月：合计只有本月 $30', /本月合计\$30/.test(txt().replace(/\s/g,'')), txt().slice(-40));
+  w.setExpMonth(prev);
+  ok('切到上月：Shopping $120、上月合计 $145', /Shopping\$120/.test(txt().replace(/\s/g,'')) && txt().replace(/\s/g,'').includes((+prev.slice(5))+'月合计$145'));
+  ok('上月流水完整，不显示「只显示部分」提示', !w.document.querySelector('.exp-partial'));
+  w.openExpenseDrill('Shopping');
+  ok('上月 Shopping 明细里能看到 Amazon', /Amazon/.test(txt()) && w.eval("drillRows().length")===1);
+  const row=w.eval("drillRows()[0].row");
+  const cash0=w.eval("cashInfo.balance");
+
+  // 部分退款：120 → 70
+  w.editLedger(row);
+  ok('对账日之后的流水不显示对账提示', !w.document.querySelector('.anchor-hint'));
+  w.document.getElementById('lg-amt').value='70';
+  w.saveLedgerEdit(row,120); await wait(600);
+  ok('Sheet 里原来那笔改成 70', amtOf(W,'Amazon')===70);
+  ok('Chase 加回 50', Math.abs(w.eval("cashInfo.balance")-(cash0+50))<0.005, String(w.eval("cashInfo.balance")));
+  let res=J(W.g.doGet({parameter:{}}));
+  ok('服务器现金同样加 50', Math.abs(res.cash.balance-(cash0+50))<0.005, String(res.cash.balance));
+  ok('上月支出少 50（Ledger_monthly 同步）', Math.abs(res.monthly[prev].expense-95)<0.005, String(res.monthly[prev].expense));
+  ok('本月支出不受影响', Math.abs(res.monthly[cur].expense-30)<0.005);
+  ok('小程序上月 Shopping 变成 $70', w.eval("expenseByCat('"+prev+"')['Shopping']")===70);
+
+  // 全额退款：删掉
+  w.eval("closeExpenseDrill()"); w.openExpenseDrill('Shopping');
+  const row2=w.eval("drillRows()[0].row");
+  w.deleteLedgerRow(row2,70); await wait(600);
+  ok('删除提示说明会加回 Chase', /加回 Chase/.test(w.__confirm||''));
+  ok('Sheet 里原来那笔删掉', amtOf(W,'Amazon')===null);
+  ok('Chase 再加回 70', Math.abs(w.eval("cashInfo.balance")-(cash0+120))<0.005);
+  res=J(W.g.doGet({parameter:{}}));
+  ok('服务器现金一致', Math.abs(res.cash.balance-(cash0+120))<0.005, String(res.cash.balance));
+
+  // 更早的月份只显示 70 天内的部分
+  if(old!==prev && old!==cur){
+    w.setExpMonth(old);
+    ok('两个月前：标明只显示 70 天内的记录', /只显示/.test(txt()) && /Sheet/.test(txt()));
+  }else ok('两个月前：标明只显示 70 天内的记录（本月份组合下不适用）', true);
+
+  // 切回收入页再回来：回到本月
+  w.switchCashTab('in'); w.switchCashTab('ex');
+  ok('切换收入/支出后回到本月', w.eval("viewYm()")===cur);
+
+  // 对账日之后才发现退款、原来那笔在对账日之前：只改统计，不加现金
+  const W2=world(dd(-1)); await wait(1500);
+  const w2=W2.w; w2.eval("openDetail('cash')"); w2.switchCashTab('ex'); w2.setExpMonth(prev); w2.openExpenseDrill('Shopping');
+  const r3=w2.eval("drillRows()[0].row"), c3=w2.eval("cashInfo.balance");
+  w2.editLedger(r3);
+  ok('对账日之前的流水：编辑时提示不会加回现金、要对账', /不会加回现金/.test((w2.document.querySelector('.anchor-hint')||{}).textContent||''));
+  w2.document.getElementById('lg-amt').value='70';
+  w2.saveLedgerEdit(r3,120); await wait(600);
+  ok('本地现金不变（和服务器口径一致）', w2.eval("cashInfo.balance")===c3, String(w2.eval("cashInfo.balance")));
+  const res2=J(W2.g.doGet({parameter:{}}));
+  ok('服务器现金也不变', Math.abs(res2.cash.balance-c3)<0.005, `${res2.cash.balance} vs ${c3}`);
+  ok('上月支出照样少 50', Math.abs(res2.monthly[prev].expense-95)<0.005);
+}
