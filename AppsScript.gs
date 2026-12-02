@@ -1,5 +1,5 @@
 /**
- * 资产驾驶舱 · Google Apps Script 后端  V9.11  (2026-12-01)
+ * 资产驾驶舱 · Google Apps Script 后端  V9.12  (2026-12-01)
  *
  * 部署：Extensions → Apps Script → 全选删除旧代码 → 粘贴本文件 → 保存
  *      → Deploy → Manage deployments → 铅笔 → Version 选 "New version" → Deploy
@@ -12,6 +12,8 @@
  * 房贷是第 6 个模块，故本轮为 V6.x；下次大改别的模块升到 V7.0。
  * 前后端共用同一个号（index.html 里的 APP_VER），方便核对是否同步上线。
  * V6.2 以前的 v2~v12 是旧的流水号，保留原样不再重编。
+ *
+ * V9.12 2026-12-01  现金页 Auto & Gas 固定支出里列出车贷月供（纯前端，后端未变）
  *
  * V9.11 2026-12-01  StockHistory 升级：上一行 D 是公式时不把 B 指回去
  *   · 真实的表：手填的是 B（月初），D（月末）= 下一行的 B。V9.9 把 B 换成 =上一行 D，

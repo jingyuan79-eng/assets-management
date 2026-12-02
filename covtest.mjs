@@ -3168,3 +3168,53 @@ console.log('\n— StockHistory：D = 下一行 B —');
   ok('上月 D 是公式时，新月份的 B 写数值不写公式', T2.StockHistory._rows[3][0]===cur && typeof T2.StockHistory._rows[3][1]==='number');
   ok('新月份追加后仍无循环', cycles(T2.StockHistory._rows).length===0, cycles(T2.StockHistory._rows).join(' | '));
 }
+
+// ══════════════ 四十、车贷在现金页可见 ══════════════
+// 车贷月供本来就由车贷模块每月记进 Auto & Gas，但现金页的固定支出里看不到它，像是没连上。
+console.log('\n— 车贷在现金页 —');
+{
+  const pad2=(n)=>String(n).padStart(2,'0');
+  const T=new Date(); T.setHours(0,0,0,0);
+  const iso=(d)=>`${d.getFullYear()}-${pad2(d.getMonth()+1)}-${pad2(d.getDate())}`;
+  const mAgo=(n,day)=>new Date(T.getFullYear(), T.getMonth()-n, day);
+  function app(car, fixed){
+    const calls=[];
+    const dom=new JSDOM(html,{runScripts:'dangerously',url:'https://x.test/',
+      beforeParse(w){ w.localStorage.clear();
+        if(fixed) w.localStorage.setItem('fixedExpenses_v1',JSON.stringify(fixed));
+        w.fetch=(u)=>{ const a=new URL(u).searchParams.get('action');
+          if(a){ calls.push(Object.fromEntries(new URL(u).searchParams)); return Promise.resolve({json:async()=>({status:'success',row:99})}); }
+          return Promise.resolve({json:async()=>({status:'success',stock:[],expense:{},ledger:[],monthly:{},ledgerMonths:[],
+            cash:{balance:20000,anchorDate:iso(mAgo(6,1)),anchorAmount:20000,hasAnchor:true,bookStart:iso(mAgo(6,1))},
+            savings:[],bond:[],notices:[],hsa:null,retire:[],config:{},property:null,car:car,rsu:null,
+            stockHistory:[],serverDate:iso(T)})}); };
+        w.alert=()=>{}; w.confirm=()=>true; w.scrollTo=()=>{}; w.Element.prototype.scrollIntoView=function(){}; }});
+    return {w:dom.window, calls};
+  }
+  // 你现在的设置：首次还款 2027-01-07、月供 800
+  let {w,calls}=app({price:56143,down:8000,loan:46097,apr:1.49,months:60,payment:800,firstPay:'2027-01-07'});
+  await wait(600);
+  let sec=w.eval("renderFixedSection('Auto & Gas')");
+  ok('Auto & Gas 固定支出里有「车贷月供 · 跟随车贷」', /车贷月供 · 跟随车贷/.test(sec));
+  ok('显示月供 $800.00 和起始日', sec.includes('$800.00') && sec.includes('2027/01/07 起') && /每月 7 号自动记账/.test(sec));
+  ok('折合每月算进车贷 800', sec.includes('折合每月 $800'));
+  ok('点这一行进车贷页', /onclick="go\('car'\)"/.test(sec));
+  ok('首次还款日之前不扣现金、不记账', !calls.some(c=>c.action==='autoLedger') && w.eval("cashInfo.balance")===20000);
+  ok('其他分类不显示车贷', !/车贷月供/.test(w.eval("renderFixedSection('Bill & utilities')")));
+
+  // 到期后：每月从现金扣、算进 Auto & Gas
+  const first=iso(mAgo(1,7));
+  ({w,calls}=app({loan:46097,apr:1.49,months:60,payment:800,firstPay:first},
+                 [{id:'f1',name:'Insurance',amount:616.82,category:'Auto & Gas',freq:'monthly',start:iso(mAgo(9,14)),enabled:true}]));
+  await wait(800);
+  const rec=calls.filter(c=>c.action==='autoLedger' && /^car:/.test(c.key));
+  ok('到期后每期记一笔 Auto & Gas $800', rec.length>=1 && rec.every(c=>c.category==='Auto & Gas' && +c.amount===800), rec.map(c=>c.key).join(','));
+  ok('Chase 同步扣掉', w.eval("cashInfo.balance")<=20000-800);
+  sec=w.eval("renderFixedSection('Auto & Gas')");
+  ok('已还期数显示在这一行', /已还 \d+\/\d+ 期/.test(sec));
+  ok('和其他固定支出并列，折合每月 = 800 + 616.82', sec.includes('Insurance') && sec.includes('折合每月 $1,417'));
+
+  // 没有车贷：不显示
+  ({w}=app(null)); await wait(500);
+  ok('没有车贷时不显示这一行', !/车贷月供/.test(w.eval("renderFixedSection('Auto & Gas')")));
+}
