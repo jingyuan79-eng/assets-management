@@ -1,5 +1,5 @@
 /**
- * 资产驾驶舱 · Google Apps Script 后端  V9.8  (2026-11-22)
+ * 资产驾驶舱 · Google Apps Script 后端  V9.9  (2026-12-01)
  *
  * 部署：Extensions → Apps Script → 全选删除旧代码 → 粘贴本文件 → 保存
  *      → Deploy → Manage deployments → 铅笔 → Version 选 "New version" → Deploy
@@ -12,6 +12,12 @@
  * 房贷是第 6 个模块，故本轮为 V6.x；下次大改别的模块升到 V7.0。
  * 前后端共用同一个号（index.html 里的 APP_VER），方便核对是否同步上线。
  * V6.2 以前的 v2~v12 是旧的流水号，保留原样不再重编。
+ *
+ * V9.9 2026-12-01  StockHistory：手改的数保留，E/F 跟着变
+ *   · E、F 改为 Sheet 公式（E = D − B − C，F = E ÷ (B + C)）；B 改为公式 = 上月的 D
+ *   · 新增隐藏列 G/H，记代码上次自动写进 C/D 的值；格子与它不同即视为手改，不再覆盖；
+ *     清空格子恢复自动
+ *   · 旧表第一次打开时自动升级（E/F 换公式；B 与上月 D 相等的换公式，不等的保留原值）
  *
  * V9.8 2026-11-22  支出页可切换到前几个月改小/删除（退款用）（纯前端，后端未变）
  *
@@ -1677,17 +1683,60 @@ function runRsu(ss) {
 //   本月净入金 = Ledger 里当月 Transfer · 券商 的合计
 //   月末 value = 当前股票账户总值（含券商现金）
 // 每次读取时只更新「当月」那一行，历史行一律不碰。
-var SH_COL = { YM:1, START:2, NET:3, END:4, GAIN:5, RATE:6 };
+var SH_COL = { YM:1, START:2, NET:3, END:4, GAIN:5, RATE:6, AUTOC:7, AUTOD:8 };
+// E、F 是 Sheet 公式（E = D − B − C，F = E ÷ (B + C)），改 B/C/D 任何一格自动重算，代码从不写这两列。
+// B 是公式 = 上个月那行的 D。G、H 记的是代码上次自动写进 C、D 的值（隐藏列）：
+// 格子里的数和它不一样，说明是你手改的，代码就不再覆盖；把格子清空就恢复自动。
 var SH_HEAD = ["年月", "月初account value", "本月净入金", "月末account value",
-               "本月投资收益", "月收益率"];
+               "本月投资收益", "月收益率", "自动·净入金（代码用）", "自动·月末（代码用）"];
+function shGainF(r) { return "=D" + r + "-B" + r + "-C" + r; }
+function shRateF(r) { return "=IF(B" + r + "+C" + r + "=0,0,E" + r + "/(B" + r + "+C" + r + "))"; }
+// 格子是否仍由代码管：空着，或者和代码上次写的值一样
+function shAuto(raw, auto) {
+  if (raw === "" || raw == null) return true;
+  if (auto === "" || auto == null) return false;
+  return Math.abs((parseFloat(raw) || 0) - (parseFloat(auto) || 0)) < 0.005;
+}
 
 function stockHistSheet(ss) {
   var sh = ss.getSheetByName("StockHistory");
   if (!sh) {
     sh = ss.insertSheet("StockHistory");
     sh.getRange(1, 1, 1, SH_HEAD.length).setValues([SH_HEAD]);
+    try { sh.hideColumns(SH_COL.AUTOC, 2); } catch (e) {}
   }
   return sh;
+}
+
+// 旧表（E/F 是写死的数值、没有 G/H）升级一次：
+//   · 所有数据行的 E、F 换成公式
+//   · B 和上个月那行的 D 相等的，换成公式 =D上一行（不相等的保留原值，不动你的历史）
+//   · 当月、上月两行在 G/H 记下现在的 C/D，当作「代码写的」，之后你一改就认得出
+function migrateStockHist(sh) {
+  var head = sh.getRange(1, 1, 1, SH_HEAD.length).getValues()[0];
+  if ((head[SH_COL.AUTOC - 1] || "").toString() === SH_HEAD[SH_COL.AUTOC - 1]) return;
+  sh.getRange(1, 1, 1, SH_HEAD.length).setValues([SH_HEAD]);
+  var rows = readStockHist(sh);
+  var last = sh.getLastRow();
+  if (last >= 2) {
+    var raw = sh.getRange(2, 1, last - 1, SH_HEAD.length).getValues();
+    var colB = [], colEF = [], colGH = [];
+    var byRow = {}; rows.forEach(function (r, i) { byRow[r.row] = { r: r, prev: rows[i - 1] || null }; });
+    var now = new Date(), cur = ymOf(now), pm = ymOf(new Date(now.getFullYear(), now.getMonth() - 1, 1));
+    for (var i = 0; i < raw.length; i++) {
+      var rowNo = i + 2, info = byRow[rowNo];
+      var b = raw[i][SH_COL.START - 1];
+      if (info && info.prev && Math.abs((parseFloat(b) || 0) - info.prev.end) < 0.005) b = "=D" + info.prev.row;
+      colB.push([b]);
+      colEF.push(info ? [shGainF(rowNo), shRateF(rowNo)] : [raw[i][SH_COL.GAIN - 1], raw[i][SH_COL.RATE - 1]]);
+      var keep = info && (info.r.ym === cur || info.r.ym === pm);
+      colGH.push(keep ? [raw[i][SH_COL.NET - 1], raw[i][SH_COL.END - 1]] : ["", ""]);
+    }
+    sh.getRange(2, SH_COL.START, raw.length, 1).setValues(colB);
+    sh.getRange(2, SH_COL.GAIN, raw.length, 2).setValues(colEF);
+    sh.getRange(2, SH_COL.AUTOC, raw.length, 2).setValues(colGH);
+  }
+  try { sh.hideColumns(SH_COL.AUTOC, 2); } catch (e) {}
 }
 
 function readStockHist(sh) {
@@ -1705,7 +1754,9 @@ function readStockHist(sh) {
       row: i + 2, ym: ym,
       start: parseFloat(v[i][SH_COL.START - 1]) || 0,
       net:   parseFloat(v[i][SH_COL.NET - 1])   || 0,
-      end:   parseFloat(v[i][SH_COL.END - 1])   || 0
+      end:   parseFloat(v[i][SH_COL.END - 1])   || 0,
+      netRaw: v[i][SH_COL.NET - 1], endRaw: v[i][SH_COL.END - 1],
+      autoC: v[i][SH_COL.AUTOC - 1], autoD: v[i][SH_COL.AUTOD - 1]
     });
   }
   out.sort(function (a, b) { return a.ym < b.ym ? -1 : a.ym > b.ym ? 1 : 0; });
@@ -1748,46 +1799,49 @@ function brokerInflow(lv, ym) {
   return Math.round(sum * 100) / 100;
 }
 
-// 维护「当月」整行；上个月只补算净入金（C）和由它推出的收益（E/F），
-// 月初/月末值（B/D）不动 —— 月末值只有当月才拿得到。上个月要在记账起始日之后，
-// 之前的历史是你手填的，一律不动。这样月底那几天的入金、事后补记的入金都会补进去。
+// 当月：C（净入金，来自流水）和 D（此刻账户市值）自动更新；上月：只自动补 C
+// （月底几天或事后补记的入金）。两者都只在格子仍由代码管的时候才写（见 shAuto）——
+// 你手改过的 C、D 一律保留。E、F、B 是公式，跟着变。记账起始日之前的月份从不碰。
 function syncStockHist(ss, lv, stock, bookStart) {
   var sh = stockHistSheet(ss);
+  migrateStockHist(sh);
   var rows = readStockHist(sh);
-  var ym = ymOf(new Date());
+  var now = new Date(), ym = ymOf(now);
+  var pm = ymOf(new Date(now.getFullYear(), now.getMonth() - 1, 1));
+  var bsYm = bookStart ? ymOf(bookStart) : null;
   var endVal = stockAccountValue(stock);
   var net = brokerInflow(lv, ym);
-  // 月初值取上一条历史的月末值；一条都没有就用「月末 − 本月净入金」倒推
-  var prev = null;
-  for (var i = 0; i < rows.length; i++) if (rows[i].ym < ym) prev = rows[i];
-  var startVal = prev ? prev.end : Math.round((endVal - net) * 100) / 100;
-  var gain = Math.round((endVal - startVal - net) * 100) / 100;
-  var rate = startVal + net > 0 ? gain / (startVal + net) : 0;
-  var line = [ym, startVal, net, endVal, gain, rate];
 
-  var pm = new Date(); pm = ymOf(new Date(pm.getFullYear(), pm.getMonth() - 1, 1));
-  var bsYm = bookStart ? ymOf(bookStart) : null;
-  for (var k = 0; k < rows.length; k++) {
-    var pr = rows[k];
-    if (pr.ym !== pm || !bsYm || pm < bsYm) continue;
+  var prev = null, cur = null;
+  for (var i = 0; i < rows.length; i++) {
+    if (rows[i].ym < ym) prev = rows[i];
+    if (rows[i].ym === ym) cur = rows[i];
+  }
+  function put(r, col, v) { sh.getRange(r.row, col, 1, 1).setValues([[v]]); }
+
+  // 上月：补净入金
+  if (prev && prev.ym === pm && bsYm && pm >= bsYm && shAuto(prev.netRaw, prev.autoC)) {
     var pnet = brokerInflow(lv, pm);
-    if (pnet === pr.net) break;
-    var pgain = Math.round((pr.end - pr.start - pnet) * 100) / 100;
-    var prate = pr.start + pnet > 0 ? pgain / (pr.start + pnet) : 0;
-    sh.getRange(pr.row, SH_COL.NET, 1, 1).setValue(pnet);
-    sh.getRange(pr.row, SH_COL.GAIN, 1, 2).setValues([[pgain, prate]]);
-    break;
+    if (pnet !== prev.net || prev.autoC === "") { put(prev, SH_COL.NET, pnet); put(prev, SH_COL.AUTOC, pnet); }
   }
 
-  var cur = null;
-  for (var j = 0; j < rows.length; j++) if (rows[j].ym === ym) cur = rows[j];
-  if (!cur) { sh.appendRow(line); }
-  else {
-    var old = sh.getRange(cur.row, 1, 1, SH_HEAD.length).getValues()[0];
-    var same = (old[SH_COL.START-1] === startVal) && (old[SH_COL.NET-1] === net) &&
-               (old[SH_COL.END-1] === endVal);
-    if (!same) sh.getRange(cur.row, 1, 1, SH_HEAD.length).setValues([line]);
+  if (!cur) {
+    var r = sh.getLastRow() + 1;
+    var b = prev ? "=D" + prev.row : Math.round((endVal - net) * 100) / 100;
+    sh.getRange(r, 1, 1, SH_HEAD.length).setValues([[ym, b, net, endVal, shGainF(r), shRateF(r), net, endVal]]);
+    try {
+      sh.getRange(r, SH_COL.START, 1, 4).setNumberFormat("$#,##0.00");
+      sh.getRange(r, SH_COL.RATE).setNumberFormat("0.00%");
+    } catch (e) {}
+  } else {
+    if (shAuto(cur.netRaw, cur.autoC) && (cur.net !== net || cur.autoC === "")) {
+      put(cur, SH_COL.NET, net); put(cur, SH_COL.AUTOC, net);
+    }
+    if (shAuto(cur.endRaw, cur.autoD) && (cur.end !== endVal || cur.autoD === "")) {
+      put(cur, SH_COL.END, endVal); put(cur, SH_COL.AUTOD, endVal);
+    }
   }
+  try { SpreadsheetApp.flush(); } catch (e) {}
   return readStockHist(sh);
 }
 

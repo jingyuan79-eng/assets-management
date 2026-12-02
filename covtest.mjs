@@ -13,16 +13,29 @@ const visibleText=(doc)=>{
 };
 const wait=(ms=350)=>new Promise(r=>setTimeout(r,ms));
 
+// 假表格里的公式：只认 StockHistory 用到的那几种（单元格引用、+ - /、IF），像 Sheets 一样
+// 读出计算结果；GOOGLEFINANCE 之类认不出的原样返回字符串。
+function evalCell(rows,v,depth){
+  if(typeof v!=='string'||v[0]!=='='||(depth||0)>50) return v;
+  const body=v.slice(1);
+  if(/[^A-Z0-9+\-*\/(),.=<> ]/.test(body) || /[A-Z]{2,}/.test(body.replace(/IF\(/g,''))) return v;
+  const js=body.replace(/([A-H])(\d+)/g,(m,c,r)=>{
+      const x=evalCell(rows,(rows[+r-1]||[])['ABCDEFGH'.indexOf(c)],(depth||0)+1);
+      return '('+(parseFloat(x)||0)+')'; })
+    .replace(/IF\(/g,'__if(').replace(/([^<>=])=([^=])/g,'$1==$2');
+  try{ return Math.round(Function('__if','return '+js)((a,b,c)=>a?b:c)*1e8)/1e8; }catch(e){ return v; }
+}
 function mkSheet(name,rows){return{_rows:rows,getName:()=>name,
- getDataRange(){const r=this._rows;return{getValues:()=>r.map(x=>x.slice())};},
+ _val(r,c){ return evalCell(this._rows,(this._rows[r-1]||[])[c-1]); },
+ getDataRange(){const r=this._rows;return{getValues:()=>r.map(x=>x.map(v=>evalCell(r,v)))};},
  clear(){this._rows.length=0;},getLastRow(){return this._rows.length;},
  _cell(r,c){while(this._rows.length<r)this._rows.push([]);const row=this._rows[r-1];
    while(row.length<c)row.push("");return row;},
  getRange(r,c,nr,nc){const self=this;nr=nr||1;nc=nc||1;return{
-   getValue:()=>(self._rows[r-1]||[])[c-1]??"",
+   getValue:()=>evalCell(self._rows,(self._rows[r-1]||[])[c-1]??""),
    setValue(v){self._cell(r,c)[c-1]=v;},setFormula(v){self._cell(r,c)[c-1]=v;},
    getValues(){const o=[];for(let i=0;i<nr;i++){const row=[];
-     for(let j=0;j<nc;j++)row.push((self._rows[r-1+i]||[])[c-1+j]??"");o.push(row);}return o;},
+     for(let j=0;j<nc;j++)row.push(evalCell(self._rows,(self._rows[r-1+i]||[])[c-1+j]??""));o.push(row);}return o;},
    setValues(v){for(let i=0;i<nr;i++){const row=self._cell(r+i,c+nc-1);
      for(let j=0;j<nc;j++)row[c-1+j]=v[i][j];}},
    clearContent(){for(let i=0;i<nr;i++){const row=self._cell(r+i,c+nc-1);
@@ -2739,7 +2752,7 @@ console.log('\n— StockHistory 入金 —');
     Stock:mkSheet('Stock',[['Symbol','Category','Share','Cost','Price'],['VOO','IndexETF',100,500,600],['Cash','Gold.coin.cash','','',1000]]),
     Anchor:mkSheet('Anchor',[['date','amount','note'],[iso(dd(-100)),20000,'起点']]),
     Savings:mkSheet('Savings',[['ID','Name','Type','Balance','Rate','Last Post','Next update','Maturity','Status'],
-      ['sv_os','OS-9250','OS',10000,0.035,iso(dd(-1)),'','','active']]),
+      ['sv_os','OS-9250','OS',10000,0.035,iso(dd(0)),'','','active']]),
     Bond:mkSheet('Bond',[['ID','Name','Type','Start','Term','Rate','Principal','Balance','LastPost','Status']]),
     Ledger_monthly:mkSheet('Ledger_monthly',[]),
     StockHistory:mkSheet('StockHistory',[['年月','月初account value','本月净入金','月末account value','本月投资收益','月收益率'],
@@ -2759,7 +2772,8 @@ console.log('\n— StockHistory 入金 —');
       w.alert=()=>{}; w.confirm=()=>true; w.scrollTo=()=>{}; w.Element.prototype.scrollIntoView=function(){}; }});
     return {w:dom.window, log};
   }
-  const hist=ym=>tabs.StockHistory._rows.find(r=>r[0]===ym);
+  const hist=ym=>{ const S=tabs.StockHistory, i=S._rows.findIndex(r=>r[0]===ym);
+    return i<0?null:S._rows[i].map((_,c)=>S._val(i+1,c+1)); };
   let a=open(); await wait(1500);
   const L=tabs.Ledger._rows.slice(1);
   const ins=L.filter(r=>r[1]==='Redeem · Marcus'), outs=L.filter(r=>r[1]==='Transfer · 券商');
@@ -2954,4 +2968,90 @@ console.log('\n— 退款：跨月改小 / 删除 —');
   const res2=J(W2.g.doGet({parameter:{}}));
   ok('服务器现金也不变', Math.abs(res2.cash.balance-c3)<0.005, `${res2.cash.balance} vs ${c3}`);
   ok('上月支出照样少 50', Math.abs(res2.monthly[prev].expense-95)<0.005);
+}
+
+// ══════════════ 三十七、StockHistory：手改保留，E/F 跟着变 ══════════════
+// 重放 2026-12-01 的 Sheet：E/F 是写死的数值；9 月 C 被手改成 6000 而 E 没跟着变；
+// 上月 C 每次打开被流水覆盖，当月整行被覆盖 —— 用户改了也白改。
+console.log('\n— StockHistory 手改 —');
+{
+  const pad2=(n)=>String(n).padStart(2,'0');
+  const T=new Date(); T.setHours(0,0,0,0);
+  const iso=(d)=>`${d.getFullYear()}-${pad2(d.getMonth()+1)}-${pad2(d.getDate())}`;
+  const mo=n=>iso(new Date(T.getFullYear(),T.getMonth()-n,1)).slice(0,7);
+  const [cur,p1,p2,p3]=[mo(0),mo(1),mo(2),mo(3)];
+  const H=['年月','月初account value','本月净入金','月末account value','本月投资收益','月收益率'];
+  const tabs={
+    Ledger:mkSheet('Ledger',[['Date','category','amount','note','key'],
+      [p1+'-02','Transfer · 券商',200,'',''],[p1+'-16','Transfer · 券商',200,'',''],[p1+'-30','Transfer · 券商',200,'','']]),
+    Stock:mkSheet('Stock',[['Symbol','Category','Share','Cost','Price'],['VOO','IndexETF',100,500,1000],['Cash','Gold.coin.cash','','',500]]),
+    Anchor:mkSheet('Anchor',[['date','amount','note'],[mo(4)+'-24',20000,'起点']]),
+    Savings:mkSheet('Savings',[['ID','Name','Type','Balance','Rate','Last Post','Next update','Maturity','Status']]),
+    Bond:mkSheet('Bond',[['ID','Name','Type','Start','Term','Rate','Principal','Balance','LastPost','Status']]),
+    Ledger_monthly:mkSheet('Ledger_monthly',[]),
+    StockHistory:mkSheet('StockHistory',[H,
+      ['2022',0,7500,7572,72,0.0096],
+      [p3,101963,6000,105724.71,2761.71,0.0268],      // 9 月：C 被手改，E 没跟着变
+      [p2,105724.71,200,100349.93,-5574.78,-0.0526],
+      [p1,100349.93,600,95862.02,-5087.91,-0.0504],
+      [cur,95862.02,0,98872.20,3010.18,0.0314]])};
+  const g=backend(tabs), S=tabs.StockHistory;
+  const open=()=>J(g.doGet({parameter:{}}));
+  const row=ym=>S._rows.findIndex(r=>r[0]===ym)+1;
+  const v=(ym,c)=>S._val(row(ym),c);
+  const set=(ym,c,x)=>{ S._rows[row(ym)-1][c-1]=x; };
+
+  open();
+  ok('升级后表头多了两列（代码用）', S._rows[0][6]==='自动·净入金（代码用）' && S._rows[0][7]==='自动·月末（代码用）');
+  ok('E、F 变成公式', /^=D\d+-B\d+-C\d+$/.test(S._rows[row(p2)-1][4]) && /^=IF\(/.test(S._rows[row(p2)-1][5]));
+  ok('B 变成公式 = 上月的 D', S._rows[row(p1)-1][1]==='=D'+row(p2));
+  ok('第一行（2022）的 B 保留原值', S._rows[1][1]===0);
+  ok('历史行数值不变：2023 年前那行收益仍是 72、收益率 0.96%', v('2022',5)===72 && Math.abs(v('2022',6)-0.0096)<0.0001);
+  ok('9 月按 C = 6000 重新算出收益（原来写死的 2761.71 和 C 对不上）',
+     Math.abs(v(p3,5)-(105724.71-101963-6000))<0.01, String(v(p3,5)));
+  ok('10 月数值照旧', Math.abs(v(p2,5)+5574.78)<0.01 && Math.abs(v(p2,6)-(-5574.78/105924.71))<0.0001);
+
+  // ① 改 10 月的 C：E、F 立刻跟着变（不用打开 App）
+  set(p2,3,1200);
+  ok('改 10 月 C → E 立刻变', Math.abs(v(p2,5)-(100349.93-105724.71-1200))<0.01, String(v(p2,5)));
+  ok('改 10 月 C → F 立刻变', Math.abs(v(p2,6)-v(p2,5)/(105724.71+1200))<1e-6);
+  open();
+  ok('打开 App 后 10 月的 C 仍是 1200', v(p2,3)===1200);
+
+  // ② 改 11 月（上月）的 C：原来会被流水打回 600，现在保留
+  set(p1,3,900); open();
+  ok('上月 C 手改后打开 App 不被覆盖', v(p1,3)===900);
+  ok('上月 E 按 900 重算', Math.abs(v(p1,5)-(95862.02-100349.93-900))<0.01, String(v(p1,5)));
+  // 清空 → 恢复自动
+  set(p1,3,''); open();
+  ok('把上月 C 清空，恢复按流水自动算（600）', v(p1,3)===600, String(v(p1,3)));
+
+  // ③ 改 11 月的 D（比如照 Webull 月结单）：12 月的 B 自动跟着变
+  set(p1,4,96500);
+  ok('改 11 月 D → 12 月 B 跟着变', v(cur,2)===96500);
+  ok('12 月收益按新的 B 重算', Math.abs(v(cur,5)-(v(cur,4)-96500-v(cur,3)))<0.01);
+
+  // ④ 当月：没手改时自动跟账户市值；手改 D 后保留
+  const live=100*1000+500;
+  ok('当月 D 自动 = 现在的账户市值', v(cur,4)===live, String(v(cur,4)));
+  set(cur,4,99999); open();
+  ok('当月 D 手改后打开 App 不被覆盖', v(cur,4)===99999);
+  tabs.Ledger._rows.push([cur+'-01','Transfer · 券商',300,'','']); open();
+  ok('当月 C 没手改，新入金照样自动算进去', v(cur,3)===300, String(v(cur,3)));
+  ok('当月 E 跟着 C 变', Math.abs(v(cur,5)-(99999-96500-300))<0.01);
+
+  // ⑤ 小程序曲线拿到的是计算后的值
+  const out=open().stockHistory, last=out[out.length-1];
+  ok('曲线：当月市值 = 手改后的 99999', last.value===99999);
+  ok('曲线：累计投入含 10 月手改的 1200 和当月 300', last.invested===7500+6000+1200+600+300, String(last.invested));
+
+  // ⑥ 新的一个月：追加一行，B/E/F 都是公式
+  const T2={StockHistory:mkSheet('StockHistory',[H.concat(['自动·净入金（代码用）','自动·月末（代码用）']),[p1,1000,0,2000,'=D2-B2-C2','=IF(B2+C2=0,0,E2/(B2+C2))','','']]),
+    Ledger:mkSheet('Ledger',[['Date','category','amount','note','key']]), Stock:tabs.Stock, Anchor:tabs.Anchor,
+    Savings:tabs.Savings, Bond:tabs.Bond, Ledger_monthly:mkSheet('Ledger_monthly',[])};
+  J(backend(T2).doGet({parameter:{}}));
+  const nr=T2.StockHistory._rows[2];
+  ok('新月份追加一行：B = 上月 D 的公式', nr[0]===cur && nr[1]==='=D2');
+  ok('新月份 E、F 是公式', nr[4]==='=D3-B3-C3' && /^=IF\(B3\+C3=0/.test(nr[5]));
+  ok('新月份 G/H 记下自动值', nr[6]===0 && nr[7]===live);
 }
