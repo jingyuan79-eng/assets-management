@@ -1,5 +1,5 @@
 /**
- * 资产驾驶舱 · Google Apps Script 后端  V9.9  (2026-12-01)
+ * 资产驾驶舱 · Google Apps Script 后端  V9.10  (2026-12-01)
  *
  * 部署：Extensions → Apps Script → 全选删除旧代码 → 粘贴本文件 → 保存
  *      → Deploy → Manage deployments → 铅笔 → Version 选 "New version" → Deploy
@@ -12,6 +12,12 @@
  * 房贷是第 6 个模块，故本轮为 V6.x；下次大改别的模块升到 V7.0。
  * 前后端共用同一个号（index.html 里的 APP_VER），方便核对是否同步上线。
  * V6.2 以前的 v2~v12 是旧的流水号，保留原样不再重编。
+ *
+ * V9.10 2026-12-01  修 V9.9 升级把 StockHistory 弄成 #REF!
+ *   · 原因：升级时不看格子是不是公式，把 E 换成 D − B − C；而历史行的 D 本身是公式
+ *     （D = B + C + E），两者循环引用，2022～2026-08 整片 #REF!。数据本身没删
+ *   · 现在用 getFormulas 判断：B～F 任何一格带公式的行整行不动，只升级纯数值的行
+ *   · 表头改为最后写，升级中途出错下次会重试
  *
  * V9.9 2026-12-01  StockHistory：手改的数保留，E/F 跟着变
  *   · E、F 改为 Sheet 公式（E = D − B − C，F = E ÷ (B + C)）；B 改为公式 = 上月的 D
@@ -1708,34 +1714,37 @@ function stockHistSheet(ss) {
   return sh;
 }
 
-// 旧表（E/F 是写死的数值、没有 G/H）升级一次：
-//   · 所有数据行的 E、F 换成公式
-//   · B 和上个月那行的 D 相等的，换成公式 =D上一行（不相等的保留原值，不动你的历史）
+// 旧表（没有 G/H）升级一次。**格子里原本是公式的一律原样保留**，只改纯数值的格子：
+//   · B～F 都没有公式的行：E、F 换成公式；B 和上月 D 相等的换成 =D上一行
+//   · 任何一格带公式的行（你自己的历史，比如 D = B + C + E）整行不动 ——
+//     V9.9 第一版不看公式，把 E 换成 D − B − C，和原来的 D 公式形成循环引用，整片 #REF!
 //   · 当月、上月两行在 G/H 记下现在的 C/D，当作「代码写的」，之后你一改就认得出
 function migrateStockHist(sh) {
   var head = sh.getRange(1, 1, 1, SH_HEAD.length).getValues()[0];
   if ((head[SH_COL.AUTOC - 1] || "").toString() === SH_HEAD[SH_COL.AUTOC - 1]) return;
-  sh.getRange(1, 1, 1, SH_HEAD.length).setValues([SH_HEAD]);
   var rows = readStockHist(sh);
   var last = sh.getLastRow();
   if (last >= 2) {
-    var raw = sh.getRange(2, 1, last - 1, SH_HEAD.length).getValues();
-    var colB = [], colEF = [], colGH = [];
+    var rng = sh.getRange(2, 1, last - 1, SH_HEAD.length);
+    var raw = rng.getValues(), fx = rng.getFormulas();
     var byRow = {}; rows.forEach(function (r, i) { byRow[r.row] = { r: r, prev: rows[i - 1] || null }; });
     var now = new Date(), cur = ymOf(now), pm = ymOf(new Date(now.getFullYear(), now.getMonth() - 1, 1));
     for (var i = 0; i < raw.length; i++) {
       var rowNo = i + 2, info = byRow[rowNo];
+      if (!info) continue;
+      var hasF = false;
+      for (var c = SH_COL.START; c <= SH_COL.RATE; c++) if (fx[i][c - 1]) hasF = true;
+      if (hasF) continue;                                     // 你的公式行：一格都不碰
       var b = raw[i][SH_COL.START - 1];
-      if (info && info.prev && Math.abs((parseFloat(b) || 0) - info.prev.end) < 0.005) b = "=D" + info.prev.row;
-      colB.push([b]);
-      colEF.push(info ? [shGainF(rowNo), shRateF(rowNo)] : [raw[i][SH_COL.GAIN - 1], raw[i][SH_COL.RATE - 1]]);
-      var keep = info && (info.r.ym === cur || info.r.ym === pm);
-      colGH.push(keep ? [raw[i][SH_COL.NET - 1], raw[i][SH_COL.END - 1]] : ["", ""]);
+      if (info.prev && Math.abs((parseFloat(b) || 0) - info.prev.end) < 0.005) b = "=D" + info.prev.row;
+      sh.getRange(rowNo, SH_COL.START, 1, 1).setValues([[b]]);
+      sh.getRange(rowNo, SH_COL.GAIN, 1, 2).setValues([[shGainF(rowNo), shRateF(rowNo)]]);
+      if (info.r.ym === cur || info.r.ym === pm)
+        sh.getRange(rowNo, SH_COL.AUTOC, 1, 2).setValues([[raw[i][SH_COL.NET - 1], raw[i][SH_COL.END - 1]]]);
     }
-    sh.getRange(2, SH_COL.START, raw.length, 1).setValues(colB);
-    sh.getRange(2, SH_COL.GAIN, raw.length, 2).setValues(colEF);
-    sh.getRange(2, SH_COL.AUTOC, raw.length, 2).setValues(colGH);
   }
+  // 表头最后写：中途出错的话下次打开还会再试，不会留下半升级的表
+  sh.getRange(1, 1, 1, SH_HEAD.length).setValues([SH_HEAD]);
   try { sh.hideColumns(SH_COL.AUTOC, 2); } catch (e) {}
 }
 
