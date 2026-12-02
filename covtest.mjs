@@ -3106,3 +3106,65 @@ console.log('\n— StockHistory 升级不碰原有公式 —');
   ok('再次打开不会重复升级（只更新当月自动值）',
      after.slice(0,7).every((r,i)=>JSON.stringify(r)===JSON.stringify(JSON.parse(snap)[i])));
 }
+
+// ══════════════ 三十九、StockHistory 升级：真实的表是「手填 B，D = 下一行 B」══════════════
+// V9.9 把 B 换成 =上一行 D，和 D = 下一行 B 互相引用，循环 → #REF!。
+// V9.10 只看本行有没有公式，9 月那行全是数值但 8 月 D 指向它的 B，照样会循环。
+console.log('\n— StockHistory：D = 下一行 B —');
+{
+  // 依赖图找循环：只看 StockHistory 里的单元格引用
+  function cycles(rows){
+    const ref=(v)=>typeof v==='string'&&v[0]==='='?[...v.matchAll(/([A-H])(\d+)/g)].map(m=>m[1]+m[2]):[];
+    const g={}; rows.forEach((r,i)=>r.forEach((v,j)=>{ g['ABCDEFGH'[j]+(i+1)]=ref(v); }));
+    const st={}, bad=[];
+    const dfs=(n,path)=>{ if(st[n]===1){ bad.push(path.concat(n).join('→')); return; } if(st[n]===2) return;
+      st[n]=1; (g[n]||[]).forEach(m=>dfs(m,path.concat(n))); st[n]=2; };
+    Object.keys(g).forEach(n=>dfs(n,[]));
+    return bad;
+  }
+  const pad2=(n)=>String(n).padStart(2,'0');
+  const T=new Date(); T.setHours(0,0,0,0);
+  const mo=n=>{ const d=new Date(T.getFullYear(),T.getMonth()-n,1); return d.getFullYear()+'-'+pad2(d.getMonth()+1); };
+  const [cur,p1,p2,p3,p4]=[mo(0),mo(1),mo(2),mo(3),mo(4)];
+  const H=['年月','月初account value','本月净入金','月末account value','本月投资收益','月收益率'];
+  // 2022、2023-01、8 月：手填 B，D = 下一行 B；9 月起是 App 写的纯数值
+  const hist=[H,
+    ['2022',0,7500,'=B3',72,0.0096],
+    ['2023-01',7572,0,'=B4',1056,0.1395],
+    [p4,98061,2000,'=B5',1902,0.019],
+    [p3,101963,6000,105724.71,2761.71,0.0268],
+    [p2,105724.71,200,100349.93,-5574.78,-0.0526],
+    [p1,100349.93,600,95862.02,-5087.91,-0.0504],
+    [cur,95862.02,0,98872.20,3010.18,0.0314]];
+  const before=hist.map(r=>r.slice());
+  const tabs={StockHistory:mkSheet('StockHistory',hist),
+    Ledger:mkSheet('Ledger',[['Date','category','amount','note','key'],[p1+'-02','Transfer · 券商',600,'','']]),
+    Stock:mkSheet('Stock',[['Symbol','Category','Share','Cost','Price'],['VOO','IndexETF',100,500,1000]]),
+    Anchor:mkSheet('Anchor',[['date','amount','note'],[p4+'-24',20000,'起点']]),
+    Savings:mkSheet('Savings',[['ID','Name','Type','Balance','Rate','Last Post','Next update','Maturity','Status']]),
+    Bond:mkSheet('Bond',[['ID','Name','Type','Start','Term','Rate','Principal','Balance','LastPost','Status']]),
+    Ledger_monthly:mkSheet('Ledger_monthly',[])};
+  const S=tabs.StockHistory;
+  ok('升级前没有循环', cycles(S._rows).length===0);
+  J(backend(tabs).doGet({parameter:{}}));
+  const bad=cycles(S._rows);
+  ok('升级后没有任何循环引用', bad.length===0, bad.slice(0,3).join(' | '));
+  ok('2022、2023-01、8 月三行一格不动', [1,2,3].every(i=>[1,2,3,4,5].every(c=>S._rows[i][c]===before[i][c])));
+  ok('9 月的 B 保留手填的数（8 月 D 指向它）', S._rows[4][1]===101963);
+  ok('8 月月末 = 9 月月初 = 101963', S._val(4,4)===101963);
+  ok('9 月 E 换成公式，按 C = 6000 算', S._rows[4][4]==='=D5-B5-C5' && Math.abs(S._val(5,5)-(105724.71-101963-6000))<0.01);
+  ok('10 月起 B 换成 =上一行 D（9 月 D 是数值，安全）', S._rows[5][1]==='=D5' && S._rows[6][1]==='=D6');
+
+  // 上一版的升级器（V9.10）在同一张表上会循环：确认这条测试真能抓到
+  const v910=hist.map(r=>r.slice()); v910[4][1]='=D4';
+  ok('对照：9 月 B 若被改成 =D4 就会循环', cycles(v910).length>0);
+
+  // 新月份追加：上月 D 是公式时写数值
+  const T2={StockHistory:mkSheet('StockHistory',[H.concat(['自动·净入金（代码用）','自动·月末（代码用）']),
+      [p2,1000,0,'=B3',0,0,'',''],[p1,2000,0,'=B4','=D3-B3-C3','=IF(B3+C3=0,0,E3/(B3+C3))','','']]),
+    Ledger:mkSheet('Ledger',[['Date','category','amount','note','key']]), Stock:tabs.Stock, Anchor:tabs.Anchor,
+    Savings:tabs.Savings, Bond:tabs.Bond, Ledger_monthly:mkSheet('Ledger_monthly',[])};
+  J(backend(T2).doGet({parameter:{}}));
+  ok('上月 D 是公式时，新月份的 B 写数值不写公式', T2.StockHistory._rows[3][0]===cur && typeof T2.StockHistory._rows[3][1]==='number');
+  ok('新月份追加后仍无循环', cycles(T2.StockHistory._rows).length===0, cycles(T2.StockHistory._rows).join(' | '));
+}

@@ -1,5 +1,5 @@
 /**
- * 资产驾驶舱 · Google Apps Script 后端  V9.10  (2026-12-01)
+ * 资产驾驶舱 · Google Apps Script 后端  V9.11  (2026-12-01)
  *
  * 部署：Extensions → Apps Script → 全选删除旧代码 → 粘贴本文件 → 保存
  *      → Deploy → Manage deployments → 铅笔 → Version 选 "New version" → Deploy
@@ -12,6 +12,12 @@
  * 房贷是第 6 个模块，故本轮为 V6.x；下次大改别的模块升到 V7.0。
  * 前后端共用同一个号（index.html 里的 APP_VER），方便核对是否同步上线。
  * V6.2 以前的 v2~v12 是旧的流水号，保留原样不再重编。
+ *
+ * V9.11 2026-12-01  StockHistory 升级：上一行 D 是公式时不把 B 指回去
+ *   · 真实的表：手填的是 B（月初），D（月末）= 下一行的 B。V9.9 把 B 换成 =上一行 D，
+ *     与 D = 下一行 B 互相引用，形成循环。V9.10 只检查本行有没有公式，挡不住这种：
+ *     9 月那行全是数值，但 8 月的 D 引用了 9 月的 B
+ *   · 现在：上一行的 D 是公式就不改 B；新月份追加时上月 D 是公式就写数值
  *
  * V9.10 2026-12-01  修 V9.9 升级把 StockHistory 弄成 #REF!
  *   · 原因：升级时不看格子是不是公式，把 E 换成 D − B − C；而历史行的 D 本身是公式
@@ -1735,9 +1741,11 @@ function migrateStockHist(sh) {
       var hasF = false;
       for (var c = SH_COL.START; c <= SH_COL.RATE; c++) if (fx[i][c - 1]) hasF = true;
       if (hasF) continue;                                     // 你的公式行：一格都不碰
-      var b = raw[i][SH_COL.START - 1];
-      if (info.prev && Math.abs((parseFloat(b) || 0) - info.prev.end) < 0.005) b = "=D" + info.prev.row;
-      sh.getRange(rowNo, SH_COL.START, 1, 1).setValues([[b]]);
+      // B 换成 =D上一行，前提是上一行的 D 是纯数值。上一行的 D 若是公式（你原来的表：
+      // 月末 D = 下一行的 B），再把 B 指回去就是循环引用 —— V9.10 漏了这一种
+      var prevDF = info.prev ? fx[info.prev.row - 2][SH_COL.END - 1] : "x";
+      if (!prevDF && Math.abs((parseFloat(raw[i][SH_COL.START - 1]) || 0) - info.prev.end) < 0.005)
+        sh.getRange(rowNo, SH_COL.START, 1, 1).setValues([["=D" + info.prev.row]]);
       sh.getRange(rowNo, SH_COL.GAIN, 1, 2).setValues([[shGainF(rowNo), shRateF(rowNo)]]);
       if (info.r.ym === cur || info.r.ym === pm)
         sh.getRange(rowNo, SH_COL.AUTOC, 1, 2).setValues([[raw[i][SH_COL.NET - 1], raw[i][SH_COL.END - 1]]]);
@@ -1836,7 +1844,9 @@ function syncStockHist(ss, lv, stock, bookStart) {
 
   if (!cur) {
     var r = sh.getLastRow() + 1;
-    var b = prev ? "=D" + prev.row : Math.round((endVal - net) * 100) / 100;
+    // 上个月的 D 若是公式（可能指向这一行的 B），就写数值，不写 =D上一行，免得循环
+    var prevDF = prev ? sh.getRange(prev.row, SH_COL.END, 1, 1).getFormulas()[0][0] : "";
+    var b = prev ? (prevDF ? prev.end : "=D" + prev.row) : Math.round((endVal - net) * 100) / 100;
     sh.getRange(r, 1, 1, SH_HEAD.length).setValues([[ym, b, net, endVal, shGainF(r), shRateF(r), net, endVal]]);
     try {
       sh.getRange(r, SH_COL.START, 1, 4).setNumberFormat("$#,##0.00");
